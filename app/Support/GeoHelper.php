@@ -39,6 +39,55 @@ class GeoHelper
     }
 
     /**
+     * Project a WGS84 lat/lng to UTM (Transverse Mercator, WGS84 ellipsoid).
+     * Defaults to zone 48 South (EPSG:32748), the site grid.
+     *
+     * @return array{easting: float, northing: float}
+     */
+    public static function toUtm(float $lat, float $lng, int $zone = 48, bool $south = true): array
+    {
+        $a = 6378137.0;
+        $f = 1 / 298.257223563;
+        $k0 = 0.9996;
+        $e2 = $f * (2 - $f);
+        $ep2 = $e2 / (1 - $e2);
+
+        $phi = deg2rad($lat);
+        $lambda0 = deg2rad(($zone - 1) * 6 - 180 + 3);
+
+        $n = $a / sqrt(1 - $e2 * sin($phi) ** 2);
+        $t = tan($phi) ** 2;
+        $c = $ep2 * cos($phi) ** 2;
+        $aa = cos($phi) * (deg2rad($lng) - $lambda0);
+
+        $m = $a * (
+            (1 - $e2 / 4 - 3 * $e2 ** 2 / 64 - 5 * $e2 ** 3 / 256) * $phi
+            - (3 * $e2 / 8 + 3 * $e2 ** 2 / 32 + 45 * $e2 ** 3 / 1024) * sin(2 * $phi)
+            + (15 * $e2 ** 2 / 256 + 45 * $e2 ** 3 / 1024) * sin(4 * $phi)
+            - (35 * $e2 ** 3 / 3072) * sin(6 * $phi)
+        );
+
+        $easting = $k0 * $n * (
+            $aa + (1 - $t + $c) * $aa ** 3 / 6
+            + (5 - 18 * $t + $t ** 2 + 72 * $c - 58 * $ep2) * $aa ** 5 / 120
+        ) + 500000.0;
+
+        $northing = $k0 * (
+            $m + $n * tan($phi) * (
+                $aa ** 2 / 2
+                + (5 - $t + 9 * $c + 4 * $c ** 2) * $aa ** 4 / 24
+                + (61 - 58 * $t + $t ** 2 + 600 * $c - 330 * $ep2) * $aa ** 6 / 720
+            )
+        );
+
+        if ($south) {
+            $northing += 10000000.0;
+        }
+
+        return ['easting' => round($easting, 2), 'northing' => round($northing, 2)];
+    }
+
+    /**
      * Haversine formula — distance in km between two lat/lng points.
      */
     public static function haversineKm(float $lat1, float $lon1, float $lat2, float $lon2): float

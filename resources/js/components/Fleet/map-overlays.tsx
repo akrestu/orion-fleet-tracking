@@ -8,6 +8,7 @@ import { UnitIcon } from '@/components/orion/unit-icon';
 import { Checkbox } from '@/components/ui/checkbox';
 import type { TimeRange } from '@/hooks/useRouteHistory';
 import { unitMeta } from '@/lib/orion/unit-types';
+import { formatUtm } from '@/lib/orion/utm';
 import { cn } from '@/lib/utils';
 import { show as deviceShow } from '@/routes/admin/devices';
 import type { DevicePosition } from '@/types/fleet';
@@ -341,6 +342,10 @@ export function UnitPopupContent({
                     <dd className="font-mono text-xs tabular-nums">
                         {device.latitude.toFixed(5)},{' '}
                         {device.longitude.toFixed(5)}
+                        <span className="block text-muted-foreground">
+                            UTM 48S{' '}
+                            {formatUtm(device.latitude, device.longitude)}
+                        </span>
                     </dd>
                 </div>
             </dl>

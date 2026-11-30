@@ -31,7 +31,7 @@ class FleetUtilizationService
         $prev = null;
 
         GpsLog::where('dev_eui', $devEui)
-            ->whereBetween('recorded_at', [$from, $to->copy()->endOfDay()])
+            ->whereBetween('recorded_at', [$from->copy()->utc(), $to->copy()->endOfDay()->utc()])
             ->orderBy('recorded_at')
             ->select(['dev_eui', 'latitude', 'longitude', 'speed_kmh', 'recorded_at'])
             ->lazy()

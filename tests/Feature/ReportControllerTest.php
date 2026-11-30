@@ -6,9 +6,12 @@ use App\Models\Geofence;
 use App\Models\GpsLog;
 use App\Models\MapTileset;
 use App\Models\User;
+use Carbon\Carbon;
 use Inertia\Testing\AssertableInertia as Assert;
 
 beforeEach(function () {
+    // Report dates are WIB days: pin the clock to midday WIB so UTC and WIB share the same date.
+    $this->travelTo(Carbon::parse('2026-03-10 05:00:00', 'UTC'));
     $this->admin = User::factory()->admin()->create();
     $this->operator = User::factory()->operator()->create();
     $this->device = Device::factory()->create();
@@ -482,4 +485,147 @@ it('denies operator access to Excel exports', function () {
     $this->actingAs($this->operator)
         ->get('/admin/reports/export/gateway-reliability')
         ->assertForbidden();
+});
+
+// --- Geofence visits ---
+
+it('lists every geofence visit with entry and exit times', function () {
+    $square = fn (float $c) => [
+        ['lat' => $c + 0.001, 'lng' => $c - 0.001],
+        ['lat' => $c + 0.001, 'lng' => $c + 0.001],
+        ['lat' => $c - 0.001, 'lng' => $c + 0.001],
+        ['lat' => $c - 0.001, 'lng' => $c - 0.001],
+    ];
+    Geofence::factory()->create(['name' => 'Workshop', 'zone_type' => 'none', 'polygon' => $square(1.0)]);
+    Geofence::factory()->create(['name' => 'Parkir A', 'zone_type' => 'parking', 'polygon' => $square(2.0)]);
+
+    $start = today()->addHours(8);
+
+    // Workshop 08:00–08:10 (exit at first fix outside), then still parked at Parkir A at the end.
+    foreach ([[1.0, 0], [1.0, 5], [1.5, 10], [2.0, 15], [2.0, 20]] as [$coord, $minute]) {
+        GpsLog::factory()->create([
+            'dev_eui' => $this->device->dev_eui,
+            'latitude' => $coord,
+            'longitude' => $coord,
+            'recorded_at' => $start->copy()->addMinutes($minute),
+        ]);
+    }
+
+    $visits = $this->actingAs($this->admin)
+        ->getJson('/admin/reports/geofence-visits?from='.today()->toDateString().'&to='.today()->toDateString())
+        ->assertOk()
+        ->json('visits');
+
+    $workshop = collect($visits)->firstWhere('geofence_name', 'Workshop');
+    $parking = collect($visits)->firstWhere('geofence_name', 'Parkir A');
+
+    expect($visits)->toHaveCount(2)
+        ->and($workshop['duration_min'])->toEqual(10)
+        ->and($workshop['exited_at'])->not->toBeNull()
+        ->and($parking['zone_type'])->toBe('parking')
+        ->and($parking['exited_at'])->toBeNull()
+        ->and($parking['duration_min'])->toEqual(5);
+});
+
+it('exports geofence visits as Excel download', function () {
+    $this->actingAs($this->admin)
+        ->get('/admin/reports/export/geofence-visits?from='.today()->toDateString().'&to='.today()->toDateString())
+        ->assertOk()
+        ->assertDownload();
+});
+
+it('counts idle time in a parking zone separately from operational idle', function () {
+    Geofence::factory()->create([
+        'zone_type' => 'parking',
+        'polygon' => [
+            ['lat' => 1.001, 'lng' => 0.999],
+            ['lat' => 1.001, 'lng' => 1.001],
+            ['lat' => 0.999, 'lng' => 1.001],
+            ['lat' => 0.999, 'lng' => 0.999],
+        ],
+    ]);
+    $start = today()->addHours(8);
+
+    GpsLog::factory()->count(21)->sequence(
+        fn ($seq) => ['recorded_at' => $start->copy()->addSeconds($seq->index * 30)]
+    )->create(['dev_eui' => $this->device->dev_eui, 'latitude' => 1.0, 'longitude' => 1.0, 'speed_kmh' => 0]);
+
+    $response = $this->actingAs($this->admin)
+        ->getJson('/admin/reports/delay-waiting?from='.today()->toDateString().'&to='.today()->toDateString())
+        ->assertOk();
+
+    expect($response->json('stops.0.type'))->toBe('parking')
+        ->and($response->json('summary.0.parking_min'))->toEqual(10)
+        ->and($response->json('summary.0.idle_min'))->toEqual(0);
+});
+
+// --- Speed profile ---
+
+it('returns daily speed stats and a time-weighted speed distribution', function () {
+    $start = today()->addHours(8);
+
+    // 0–4 min at 30 km/h, 4–6 min at 60 km/h, then stopped.
+    foreach ([[30, 0], [30, 2], [60, 4], [0, 6]] as [$speed, $minute]) {
+        GpsLog::factory()->create([
+            'dev_eui' => $this->device->dev_eui,
+            'speed_kmh' => $speed,
+            'recorded_at' => $start->copy()->addMinutes($minute),
+        ]);
+    }
+
+    $response = $this->actingAs($this->admin)
+        ->getJson('/admin/reports/speed-profile?from='.today()->toDateString().'&to='.today()->toDateString())
+        ->assertOk();
+
+    $distribution = collect($response->json('distribution'))->keyBy('label');
+
+    expect($response->json('daily'))->toHaveCount(1)
+        ->and($response->json('daily.0.max_speed_kmh'))->toEqual(60)
+        ->and($response->json('daily.0.avg_speed_kmh'))->toEqual(40)
+        ->and($distribution['30–40']['pct'])->toEqual(66.7)
+        ->and($distribution['50+']['pct'])->toEqual(33.3);
+});
+
+it('exports the speed profile as Excel download', function () {
+    $this->actingAs($this->admin)
+        ->get('/admin/reports/export/speed-profile?from='.today()->toDateString().'&to='.today()->toDateString())
+        ->assertOk()
+        ->assertDownload();
+});
+
+it('denies operator access to geofence visits and speed profile', function () {
+    $this->actingAs($this->operator)->getJson('/admin/reports/geofence-visits')->assertForbidden();
+    $this->actingAs($this->operator)->getJson('/admin/reports/speed-profile')->assertForbidden();
+});
+
+it('adds UTM 48S coordinates to the GPS log CSV export', function () {
+    GpsLog::factory()->create(['dev_eui' => $this->device->dev_eui, 'latitude' => 0, 'longitude' => 105, 'recorded_at' => today()->addHours(8)]);
+
+    $csv = $this->actingAs($this->admin)
+        ->get('/admin/reports/export/gps-logs?from='.today()->toDateString().'&to='.today()->toDateString())
+        ->streamedContent();
+
+    expect($csv)->toContain('UTM 48S Easting')
+        ->and($csv)->toContain(',500000,10000000,');
+});
+
+it('treats report dates as WIB calendar days', function () {
+    // 2026-03-10 20:00 UTC is 2026-03-11 03:00 WIB.
+    foreach ([0, 2] as $minute) {
+        GpsLog::factory()->create([
+            'dev_eui' => $this->device->dev_eui,
+            'speed_kmh' => 20,
+            'recorded_at' => Carbon::parse('2026-03-10 20:00:00', 'UTC')->addMinutes($minute),
+        ]);
+    }
+
+    $march10 = $this->actingAs($this->admin)
+        ->getJson('/admin/reports/speed-profile?from=2026-03-10&to=2026-03-10')
+        ->assertOk();
+    $march11 = $this->actingAs($this->admin)
+        ->getJson('/admin/reports/speed-profile?from=2026-03-11&to=2026-03-11')
+        ->assertOk();
+
+    expect($march10->json('daily'))->toBeEmpty()
+        ->and($march11->json('daily.0.date'))->toBe('2026-03-11');
 });

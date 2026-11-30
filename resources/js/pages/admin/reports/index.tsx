@@ -78,6 +78,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useAnimatedMarkerPosition } from '@/hooks/use-animated-marker';
 import { useUrlFilter } from '@/hooks/useUrlFilter';
 import { toUnitType } from '@/lib/orion/unit-types';
+import { formatUtm } from '@/lib/orion/utm';
 import adminReports from '@/routes/admin/reports';
 import fleet from '@/routes/fleet';
 import type { GpsLogPoint } from '@/types/fleet';
@@ -184,7 +185,7 @@ type StopRow = {
     dev_eui: string;
     device_name: string;
     unit_type: string;
-    type: 'waiting' | 'delay';
+    type: 'waiting' | 'delay' | 'parking';
     zone: string;
     started_at: string;
     ended_at: string;
@@ -199,6 +200,9 @@ type StopSummary = {
     waiting_min: number;
     delay_count: number;
     delay_min: number;
+    parking_count: number;
+    parking_min: number;
+    idle_min: number;
 };
 
 type GatewayRow = {
@@ -380,6 +384,19 @@ function formatMin(min: number | null): string {
     return m > 0 ? `${h}h ${m}m` : `${h}h`;
 }
 
+function formatDateTime(iso: string | null): string {
+    if (!iso) {
+        return '—';
+    }
+
+    return new Date(iso).toLocaleString([], {
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+    });
+}
+
 function formatTime(iso: string | null): string {
     if (!iso) {
         return '—';
@@ -500,6 +517,15 @@ function RawGpsDataTab({ devices }: { devices: DeviceOption[] }) {
             cell: ({ row }) => (
                 <span className="font-mono text-sm tabular-nums">
                     {row.original.longitude.toFixed(6)}
+                </span>
+            ),
+        },
+        {
+            id: 'utm',
+            header: 'UTM 48S (E / N)',
+            cell: ({ row }) => (
+                <span className="font-mono text-sm whitespace-nowrap tabular-nums">
+                    {formatUtm(row.original.latitude, row.original.longitude)}
                 </span>
             ),
         },
@@ -2584,7 +2610,9 @@ function DelayWaitingTab({ devices }: { devices: DeviceOption[] }) {
             accessorKey: 'type',
             header: 'Type',
             cell: ({ row }) =>
-                row.original.type === 'waiting' ? (
+                row.original.type === 'parking' ? (
+                    <Badge variant="offline">Parking</Badge>
+                ) : row.original.type === 'waiting' ? (
                     <Badge variant="warning" className="capitalize">
                         Waiting
                     </Badge>
@@ -2689,6 +2717,12 @@ function DelayWaitingTab({ devices }: { devices: DeviceOption[] }) {
                                     <TableHead>Waiting Time</TableHead>
                                     <TableHead>Delay Stops</TableHead>
                                     <TableHead>Delay Time</TableHead>
+                                    <TableHead className="text-right">
+                                        Idle Total
+                                    </TableHead>
+                                    <TableHead className="text-right">
+                                        Parking Time
+                                    </TableHead>
                                 </TableRow>
                             </TableHeader>
                             <TableBody>
@@ -2716,6 +2750,12 @@ function DelayWaitingTab({ devices }: { devices: DeviceOption[] }) {
                                         </TableCell>
                                         <TableCell className="text-danger tabular-nums">
                                             {formatMin(s.delay_min)}
+                                        </TableCell>
+                                        <TableCell className="text-right font-semibold tabular-nums">
+                                            {formatMin(s.idle_min)}
+                                        </TableCell>
+                                        <TableCell className="text-right text-muted-foreground tabular-nums">
+                                            {formatMin(s.parking_min)}
                                         </TableCell>
                                     </TableRow>
                                 ))}
@@ -3310,9 +3350,484 @@ function ExportTab({ devices }: { devices: DeviceOption[] }) {
     );
 }
 
+type GeofenceVisitRow = {
+    dev_eui: string;
+    device_name: string;
+    unit_type: string;
+    geofence_name: string;
+    zone_type: string;
+    entered_at: string;
+    exited_at: string | null;
+    duration_min: number;
+};
+
+type SpeedDailyRow = {
+    dev_eui: string;
+    device_name: string;
+    unit_type: string;
+    date: string;
+    avg_speed_kmh: number | null;
+    max_speed_kmh: number;
+    moving_hours: number;
+    point_count: number;
+};
+
+type SpeedBand = {
+    label: string;
+    min_kmh: number;
+    max_kmh: number | null;
+    hours: number;
+    pct: number;
+};
+
+type SpeedUnitRow = {
+    dev_eui: string;
+    device_name: string;
+    unit_type: string;
+    avg_speed_kmh: number | null;
+    max_speed_kmh: number;
+    moving_hours: number;
+    bands_pct: number[];
+};
+
+/** Shared filter + fetch + export plumbing for the simple JSON report tabs. */
+function useReportFetch<T>(
+    url: () => string,
+    exportUrl: () => string,
+    defaultFrom: string,
+) {
+    const [devEui, setDevEui] = useUrlFilter('dev_eui', 'all');
+    const [dateFrom, setDateFrom] = useUrlFilter('from', defaultFrom);
+    const [dateTo, setDateTo] = useUrlFilter('to', today);
+    const [data, setData] = useState<T | null>(null);
+    const [error, setError] = useState<string | null>(null);
+    const [loading, setLoading] = useState(false);
+
+    const buildParams = (
+        dEui: string,
+        from: string,
+        to: string,
+    ): Record<string, string> => ({
+        from,
+        to,
+        ...(dEui !== 'all' ? { dev_eui: dEui } : {}),
+    });
+
+    const fetchData = useCallback(
+        async (dEui: string, from: string, to: string) => {
+            setLoading(true);
+            setError(null);
+
+            try {
+                const res = await fetch(
+                    url() + buildQueryString(buildParams(dEui, from, to)),
+                    {
+                        headers: {
+                            Accept: 'application/json',
+                            'X-Requested-With': 'XMLHttpRequest',
+                        },
+                    },
+                );
+                const json = await res.json();
+
+                if (!res.ok) {
+                    setError(json.message ?? 'Failed to load the report.');
+
+                    return;
+                }
+
+                setData(json);
+            } finally {
+                setLoading(false);
+            }
+        },
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [],
+    );
+
+    useEffect(() => {
+        // eslint-disable-next-line react-hooks/set-state-in-effect
+        fetchData(devEui, dateFrom, dateTo);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
+    return {
+        filterProps: {
+            devEui,
+            onDevEuiChange: setDevEui,
+            dateFrom,
+            onDateFromChange: setDateFrom,
+            dateTo,
+            onDateToChange: setDateTo,
+            onClear: () => {
+                setDevEui('all');
+                setDateFrom(defaultFrom);
+                setDateTo(today);
+                setData(null);
+            },
+            onApply: () => fetchData(devEui, dateFrom, dateTo),
+            loading,
+        },
+        data,
+        error,
+        loading,
+        exportExcel: () => {
+            window.location.href =
+                exportUrl() +
+                buildQueryString(buildParams(devEui, dateFrom, dateTo));
+        },
+    };
+}
+
+function GeofenceVisitsTab({ devices }: { devices: DeviceOption[] }) {
+    const { filterProps, data, error, loading, exportExcel } = useReportFetch<{
+        visits: GeofenceVisitRow[];
+        warning: string | null;
+    }>(
+        () => adminReports.geofenceVisits.url(),
+        () => adminReports.export.geofenceVisits.url(),
+        today,
+    );
+    const [page, setPage] = useState(0);
+    const pageSize = 25;
+    const visits = data?.visits ?? [];
+    const pageCount = Math.max(1, Math.ceil(visits.length / pageSize));
+    const rows = visits.slice(page * pageSize, (page + 1) * pageSize);
+
+    return (
+        <div className="flex flex-col gap-4">
+            <FilterBar devices={devices} {...filterProps} />
+
+            {(error ?? data?.warning) && (
+                <p className="rounded-md bg-warning-bg px-3 py-2 text-sm text-warning">
+                    {error ?? data?.warning}
+                </p>
+            )}
+
+            <div className="overflow-x-auto rounded-md border">
+                <Table>
+                    <TableHeader>
+                        <TableRow>
+                            <TableHead>Device</TableHead>
+                            <TableHead>Geofence</TableHead>
+                            <TableHead>Entered</TableHead>
+                            <TableHead>Exited</TableHead>
+                            <TableHead className="text-right">
+                                Duration
+                            </TableHead>
+                        </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                        {loading ? (
+                            <TableSkeleton cols={5} />
+                        ) : rows.length ? (
+                            rows.map((v) => (
+                                <TableRow
+                                    key={`${v.dev_eui}-${v.geofence_name}-${v.entered_at}`}
+                                >
+                                    <TableCell className="font-medium">
+                                        {v.device_name}
+                                    </TableCell>
+                                    <TableCell>
+                                        <div>{v.geofence_name}</div>
+                                        {v.zone_type !== 'none' && (
+                                            <span className="text-xs text-muted-foreground capitalize">
+                                                {v.zone_type}
+                                            </span>
+                                        )}
+                                    </TableCell>
+                                    <TableCell className="whitespace-nowrap tabular-nums">
+                                        {formatDateTime(v.entered_at)}
+                                    </TableCell>
+                                    <TableCell className="whitespace-nowrap tabular-nums">
+                                        {v.exited_at ? (
+                                            formatDateTime(v.exited_at)
+                                        ) : (
+                                            <Badge variant="online">
+                                                Still inside
+                                            </Badge>
+                                        )}
+                                    </TableCell>
+                                    <TableCell className="text-right font-medium tabular-nums">
+                                        {formatMin(v.duration_min)}
+                                    </TableCell>
+                                </TableRow>
+                            ))
+                        ) : (
+                            <TableRow>
+                                <TableCell
+                                    colSpan={5}
+                                    className="h-24 text-center text-muted-foreground"
+                                >
+                                    {data
+                                        ? 'No geofence visits in the selected period.'
+                                        : 'Apply filters to load the report.'}
+                                </TableCell>
+                            </TableRow>
+                        )}
+                    </TableBody>
+                </Table>
+            </div>
+
+            <div className="flex items-center gap-2">
+                <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setPage((p) => Math.max(0, p - 1))}
+                    disabled={page === 0}
+                >
+                    Previous
+                </Button>
+                <span className="text-sm text-muted-foreground tabular-nums">
+                    Page {page + 1} of {pageCount}
+                </span>
+                <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                        setPage((p) => Math.min(pageCount - 1, p + 1))
+                    }
+                    disabled={page >= pageCount - 1}
+                >
+                    Next
+                </Button>
+                <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={exportExcel}
+                    className="ml-auto gap-1.5"
+                    disabled={!data}
+                >
+                    <Download className="h-4 w-4" />
+                    Export Excel
+                </Button>
+            </div>
+        </div>
+    );
+}
+
+function formatKmh(value: number | null): string {
+    return value === null ? '—' : `${value.toFixed(1)} km/h`;
+}
+
+function speedBandClass(index: number): string {
+    if (index === 0) {
+        return 'bg-muted-foreground/40';
+    }
+
+    if (index <= 2) {
+        return 'bg-speed-slow';
+    }
+
+    return index <= 4 ? 'bg-speed-mod' : 'bg-speed-fast';
+}
+
+function SpeedProfileTab({ devices }: { devices: DeviceOption[] }) {
+    const { filterProps, data, error, loading, exportExcel } = useReportFetch<{
+        daily: SpeedDailyRow[];
+        distribution: SpeedBand[];
+        units: SpeedUnitRow[];
+    }>(
+        () => adminReports.speedProfile.url(),
+        () => adminReports.export.speedProfile.url(),
+        firstOfMonth,
+    );
+    const distribution = data?.distribution ?? [];
+    const maxPct = Math.max(1, ...distribution.map((b) => b.pct));
+
+    return (
+        <div className="flex flex-col gap-4">
+            <FilterBar devices={devices} {...filterProps} />
+
+            {error && (
+                <p className="rounded-md bg-danger-bg px-3 py-2 text-sm text-danger">
+                    {error}
+                </p>
+            )}
+
+            <Card>
+                <CardHeader className="pb-3">
+                    <CardTitle className="text-sm font-medium">
+                        Speed distribution (share of operating time)
+                    </CardTitle>
+                </CardHeader>
+                <CardContent className="flex flex-col gap-2">
+                    {loading ? (
+                        <div className="h-40 animate-pulse rounded-md bg-muted motion-reduce:animate-none" />
+                    ) : distribution.every((b) => b.hours === 0) ? (
+                        <p className="py-6 text-center text-sm text-muted-foreground">
+                            No GPS data in the selected period.
+                        </p>
+                    ) : (
+                        distribution.map((band, i) => (
+                            <div
+                                key={band.label}
+                                className="grid grid-cols-[110px_1fr_110px] items-center gap-3 text-sm"
+                            >
+                                <span className="text-muted-foreground tabular-nums">
+                                    {band.label} km/h
+                                </span>
+                                <div className="h-4 rounded-sm bg-muted">
+                                    <div
+                                        className={`h-4 rounded-sm ${speedBandClass(i)}`}
+                                        style={{
+                                            width: `${(band.pct / maxPct) * 100}%`,
+                                        }}
+                                    />
+                                </div>
+                                <span className="text-right tabular-nums">
+                                    {band.pct.toFixed(1)}% ·{' '}
+                                    {band.hours.toFixed(1)} h
+                                </span>
+                            </div>
+                        ))
+                    )}
+                </CardContent>
+            </Card>
+
+            {data && data.units.length > 0 && (
+                <Card>
+                    <CardHeader className="pb-3">
+                        <CardTitle className="text-sm font-medium">
+                            Per-unit summary
+                        </CardTitle>
+                    </CardHeader>
+                    <CardContent className="overflow-x-auto p-0">
+                        <Table>
+                            <TableHeader>
+                                <TableRow>
+                                    <TableHead>Device</TableHead>
+                                    <TableHead className="text-right">
+                                        Avg moving
+                                    </TableHead>
+                                    <TableHead className="text-right">
+                                        Max
+                                    </TableHead>
+                                    <TableHead className="text-right">
+                                        Moving hours
+                                    </TableHead>
+                                    {distribution.map((b) => (
+                                        <TableHead
+                                            key={b.label}
+                                            className="text-right whitespace-nowrap"
+                                        >
+                                            {b.label}
+                                        </TableHead>
+                                    ))}
+                                </TableRow>
+                            </TableHeader>
+                            <TableBody>
+                                {data.units.map((u) => (
+                                    <TableRow key={u.dev_eui}>
+                                        <TableCell className="font-medium">
+                                            {u.device_name}
+                                        </TableCell>
+                                        <TableCell className="text-right tabular-nums">
+                                            {formatKmh(u.avg_speed_kmh)}
+                                        </TableCell>
+                                        <TableCell className="text-right font-semibold tabular-nums">
+                                            {formatKmh(u.max_speed_kmh)}
+                                        </TableCell>
+                                        <TableCell className="text-right tabular-nums">
+                                            {u.moving_hours.toFixed(1)}
+                                        </TableCell>
+                                        {u.bands_pct.map((pct, i) => (
+                                            <TableCell
+                                                key={i}
+                                                className="text-right text-muted-foreground tabular-nums"
+                                            >
+                                                {pct.toFixed(0)}%
+                                            </TableCell>
+                                        ))}
+                                    </TableRow>
+                                ))}
+                            </TableBody>
+                        </Table>
+                    </CardContent>
+                </Card>
+            )}
+
+            <Card>
+                <CardHeader className="flex flex-row items-center justify-between pb-3">
+                    <CardTitle className="text-sm font-medium">
+                        Daily per unit
+                    </CardTitle>
+                    <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={exportExcel}
+                        className="gap-1.5"
+                        disabled={!data}
+                    >
+                        <Download className="h-4 w-4" />
+                        Export Excel
+                    </Button>
+                </CardHeader>
+                <CardContent className="overflow-x-auto p-0">
+                    <Table>
+                        <TableHeader>
+                            <TableRow>
+                                <TableHead>Date</TableHead>
+                                <TableHead>Device</TableHead>
+                                <TableHead className="text-right">
+                                    Avg moving
+                                </TableHead>
+                                <TableHead className="text-right">
+                                    Max
+                                </TableHead>
+                                <TableHead className="text-right">
+                                    Moving hours
+                                </TableHead>
+                            </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                            {loading ? (
+                                <TableSkeleton cols={5} />
+                            ) : data?.daily.length ? (
+                                data.daily.map((d) => (
+                                    <TableRow key={`${d.dev_eui}-${d.date}`}>
+                                        <TableCell className="whitespace-nowrap tabular-nums">
+                                            {d.date}
+                                        </TableCell>
+                                        <TableCell className="font-medium">
+                                            {d.device_name}
+                                        </TableCell>
+                                        <TableCell className="text-right tabular-nums">
+                                            {formatKmh(d.avg_speed_kmh)}
+                                        </TableCell>
+                                        <TableCell className="text-right font-semibold tabular-nums">
+                                            {formatKmh(d.max_speed_kmh)}
+                                        </TableCell>
+                                        <TableCell className="text-right tabular-nums">
+                                            {d.moving_hours.toFixed(1)}
+                                        </TableCell>
+                                    </TableRow>
+                                ))
+                            ) : (
+                                <TableRow>
+                                    <TableCell
+                                        colSpan={5}
+                                        className="h-24 text-center text-muted-foreground"
+                                    >
+                                        {data
+                                            ? 'No GPS data in the selected period.'
+                                            : 'Apply filters to load the report.'}
+                                    </TableCell>
+                                </TableRow>
+                            )}
+                        </TableBody>
+                    </Table>
+                </CardContent>
+            </Card>
+        </div>
+    );
+}
+
 const REPORT_TABS: { value: string; label: string }[] = [
     { value: 'tracking', label: 'Tracking' },
     { value: 'safety', label: 'Safety' },
+    { value: 'geofence', label: 'Geofence Visits' },
+    { value: 'speed', label: 'Speed' },
     { value: 'maintenance', label: 'Maintenance' },
     { value: 'productivity', label: 'Productivity' },
     { value: 'infrastructure', label: 'Infrastructure' },
@@ -3382,6 +3897,14 @@ export default function ReportsIndex({ devices, tilesets }: PageProps) {
 
                             <TabsContent value="safety">
                                 <SafetyMonitoringTab devices={devices} />
+                            </TabsContent>
+
+                            <TabsContent value="geofence">
+                                <GeofenceVisitsTab devices={devices} />
+                            </TabsContent>
+
+                            <TabsContent value="speed">
+                                <SpeedProfileTab devices={devices} />
                             </TabsContent>
 
                             <TabsContent value="maintenance">

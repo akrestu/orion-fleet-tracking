@@ -8,7 +8,9 @@ use App\Models\Alert;
 use App\Models\Device;
 use App\Models\GpsLog;
 use App\Models\MapTileset;
+use App\Services\DashboardService;
 use App\Services\ReportService;
+use App\Support\GeoHelper;
 use App\Support\SpreadsheetSanitizer;
 use Carbon\CarbonInterface;
 use Illuminate\Http\JsonResponse;
@@ -51,12 +53,12 @@ class ReportController extends Controller
 
     public function summary(): JsonResponse
     {
-        $today = now()->startOfDay();
+        $today = now(DashboardService::TIMEZONE)->startOfDay();
 
         $activeUnits = Device::active()->count();
         $onlineNow = Device::active()->where('last_seen_at', '>=', now()->subMinutes(10))->count();
         $alertsToday = Alert::whereIn('alert_type', ['overspeed', 'geofence'])
-            ->whereDate('triggered_at', $today)
+            ->whereBetween('triggered_at', [$today->copy()->utc(), $today->copy()->endOfDay()->utc()])
             ->count();
 
         $utilizationRows = $this->reportService->fleetUtilizationRows($today, $today, null);
@@ -147,7 +149,7 @@ class ReportController extends Controller
         [$from, $to, $devEuiFilter] = $this->parseDateRange($request, abortOnRangeExceeded: true);
 
         $query = GpsLog::with('device')
-            ->whereBetween('recorded_at', [$from, $to->copy()->endOfDay()])
+            ->whereBetween('recorded_at', [$from->copy()->utc(), $to->copy()->endOfDay()->utc()])
             ->orderBy('recorded_at');
 
         if ($devEuiFilter) {
@@ -163,18 +165,22 @@ class ReportController extends Controller
                 return;
             }
 
-            fputcsv($handle, ['Device Name', 'DEV EUI', 'Unit Type', 'Latitude', 'Longitude', 'Speed (km/h)', 'Heading (°)', 'HDOP', 'Satellites', 'RSSI', 'SNR', 'Recorded At']);
+            fputcsv($handle, ['Device Name', 'DEV EUI', 'Unit Type', 'Latitude', 'Longitude', 'UTM 48S Easting', 'UTM 48S Northing', 'Speed (km/h)', 'Heading (°)', 'HDOP', 'Satellites', 'RSSI', 'SNR', 'Recorded At']);
 
             $sanitize = fn (string $value): mixed => SpreadsheetSanitizer::cell($value);
 
             $query->chunk(500, function ($logs) use ($handle, $sanitize) {
                 foreach ($logs as $log) {
+                    $utm = GeoHelper::toUtm((float) $log->latitude, (float) $log->longitude);
+
                     fputcsv($handle, [
                         $sanitize($log->device?->device_name ?? $log->dev_eui),
                         $sanitize($log->dev_eui),
                         $sanitize($log->device?->unit_type ?? 'other'),
                         $log->latitude,
                         $log->longitude,
+                        $utm['easting'],
+                        $utm['northing'],
                         $log->speed_kmh,
                         $log->heading_deg,
                         $log->hdop,
@@ -197,7 +203,7 @@ class ReportController extends Controller
         [$from, $to, $devEuiFilter] = $this->parseDateRange($request, abortOnRangeExceeded: true);
 
         $query = Alert::with('device')
-            ->whereBetween('triggered_at', [$from, $to->copy()->endOfDay()])
+            ->whereBetween('triggered_at', [$from->copy()->utc(), $to->copy()->endOfDay()->utc()])
             ->orderBy('triggered_at', 'desc');
 
         if ($devEuiFilter) {
@@ -248,7 +254,7 @@ class ReportController extends Controller
         $request->validate(['page' => ['nullable', 'integer', 'min:1']]);
 
         $paginator = GpsLog::with('device')
-            ->whereBetween('recorded_at', [$from, $to->copy()->endOfDay()])
+            ->whereBetween('recorded_at', [$from->copy()->utc(), $to->copy()->endOfDay()->utc()])
             ->when($devEuiFilter, fn ($q) => $q->where('dev_eui', $devEuiFilter))
             ->orderBy('recorded_at', 'desc')
             ->paginate(50, page: $request->integer('page', 1));
@@ -380,6 +386,70 @@ class ReportController extends Controller
         );
     }
 
+    public function geofenceVisits(Request $request): JsonResponse
+    {
+        [$from, $to, $devEuiFilter] = $this->parseDateRange($request, startOfDay: true);
+
+        return response()->json($this->reportService->geofenceVisitsData($from, $to, $devEuiFilter));
+    }
+
+    public function exportGeofenceVisits(Request $request): BinaryFileResponse
+    {
+        [$from, $to, $devEuiFilter] = $this->parseDateRange($request, startOfDay: true, abortOnRangeExceeded: true);
+
+        ['visits' => $visits] = $this->reportService->geofenceVisitsData($from, $to, $devEuiFilter);
+
+        $export = array_map(fn (array $v) => [
+            'Device Name' => $v['device_name'],
+            'DEV EUI' => $v['dev_eui'],
+            'Unit Type' => $v['unit_type'],
+            'Geofence' => $v['geofence_name'],
+            'Zone Type' => ucfirst((string) $v['zone_type']),
+            'Entered At' => $v['entered_at'],
+            'Exited At' => $v['exited_at'] ?? 'Still inside',
+            'Duration (min)' => $v['duration_min'],
+        ], $visits);
+
+        $filename = 'geofence-visits-'.$from->toDateString().'-to-'.$to->toDateString().'.xlsx';
+
+        return Excel::download(
+            new ArrayExport($export, ['Device Name', 'DEV EUI', 'Unit Type', 'Geofence', 'Zone Type', 'Entered At', 'Exited At', 'Duration (min)'], 'Geofence Visits'),
+            $filename,
+        );
+    }
+
+    public function speedProfile(Request $request): JsonResponse
+    {
+        [$from, $to, $devEuiFilter] = $this->parseDateRange($request, startOfDay: true);
+
+        return response()->json($this->reportService->speedProfileData($from, $to, $devEuiFilter));
+    }
+
+    public function exportSpeedProfile(Request $request): BinaryFileResponse
+    {
+        [$from, $to, $devEuiFilter] = $this->parseDateRange($request, startOfDay: true, abortOnRangeExceeded: true);
+
+        ['daily' => $daily] = $this->reportService->speedProfileData($from, $to, $devEuiFilter);
+
+        $export = array_map(fn (array $d) => [
+            'Date' => $d['date'],
+            'Device Name' => $d['device_name'],
+            'DEV EUI' => $d['dev_eui'],
+            'Unit Type' => $d['unit_type'],
+            'Avg Moving Speed (km/h)' => $d['avg_speed_kmh'],
+            'Max Speed (km/h)' => $d['max_speed_kmh'],
+            'Moving Hours' => $d['moving_hours'],
+            'GPS Points' => $d['point_count'],
+        ], $daily);
+
+        $filename = 'speed-profile-'.$from->toDateString().'-to-'.$to->toDateString().'.xlsx';
+
+        return Excel::download(
+            new ArrayExport($export, ['Date', 'Device Name', 'DEV EUI', 'Unit Type', 'Avg Moving Speed (km/h)', 'Max Speed (km/h)', 'Moving Hours', 'GPS Points'], 'Speed Profile'),
+            $filename,
+        );
+    }
+
     public function gatewayReliability(Request $request): JsonResponse
     {
         [$from, $to] = $this->parseDateRange($request, defaultFrom: fn () => now()->subDay());
@@ -418,6 +488,8 @@ class ReportController extends Controller
     /**
      * Validate and resolve the common `from`/`to`/`dev_eui` report filters.
      *
+     * Dates are site calendar days (WIB); queries convert the bounds to UTC, the storage timezone.
+     *
      * @return array{0: CarbonInterface, 1: CarbonInterface, 2: ?string}
      */
     private function parseDateRange(
@@ -432,8 +504,10 @@ class ReportController extends Controller
             'dev_eui' => ['nullable', 'string'],
         ]);
 
-        $from = $request->date('from') ?? ($defaultFrom ? $defaultFrom() : ($startOfDay ? now()->startOfDay() : now()->startOfMonth()));
-        $to = $request->date('to') ?? now()->endOfDay();
+        $timezone = DashboardService::TIMEZONE;
+        $from = $request->date('from', tz: $timezone)
+            ?? ($defaultFrom ? $defaultFrom() : ($startOfDay ? now($timezone)->startOfDay() : now($timezone)->startOfMonth()));
+        $to = $request->date('to', tz: $timezone) ?? now($timezone)->endOfDay();
 
         if ($from->diffInDays($to) > 90) {
             if ($abortOnRangeExceeded) {

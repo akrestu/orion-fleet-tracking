@@ -72,6 +72,10 @@ Route::middleware(['auth', 'verified', 'role:admin'])
         Route::get('reports/export/delay-waiting', [AdminReportController::class, 'exportDelayWaiting'])->name('reports.export.delay-waiting');
         Route::get('reports/export/gateway-reliability', [AdminReportController::class, 'exportGatewayReliability'])->name('reports.export.gateway-reliability');
         Route::get('reports/cycle-time', [AdminReportController::class, 'cycleTime'])->name('reports.cycle-time');
+        Route::get('reports/geofence-visits', [AdminReportController::class, 'geofenceVisits'])->name('reports.geofence-visits');
+        Route::get('reports/export/geofence-visits', [AdminReportController::class, 'exportGeofenceVisits'])->name('reports.export.geofence-visits');
+        Route::get('reports/speed-profile', [AdminReportController::class, 'speedProfile'])->name('reports.speed-profile');
+        Route::get('reports/export/speed-profile', [AdminReportController::class, 'exportSpeedProfile'])->name('reports.export.speed-profile');
         Route::get('reports/delay-waiting', [AdminReportController::class, 'delayWaiting'])->name('reports.delay-waiting');
         Route::get('reports/gateway-reliability', [AdminReportController::class, 'gatewayReliability'])->name('reports.gateway-reliability');
         Route::get('system-settings', [AdminSystemSettingController::class, 'index'])->name('system-settings.index');

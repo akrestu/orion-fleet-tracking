@@ -23,6 +23,7 @@ import { useAppearance } from '@/hooks/use-appearance';
 import { useRouteHistory } from '@/hooks/useRouteHistory';
 import type { TimeRange } from '@/hooks/useRouteHistory';
 import { toUnitType, unitMeta } from '@/lib/orion/unit-types';
+import { formatUtm } from '@/lib/orion/utm';
 import { cn } from '@/lib/utils';
 import { index as adminDevicesIndex } from '@/routes/admin/devices';
 import { gpsLogs as exportGpsLogs } from '@/routes/admin/reports/export';
@@ -437,6 +438,12 @@ export default function DeviceShow({
                                             <td className="text-left font-mono text-xs">
                                                 {log.latitude.toFixed(5)},{' '}
                                                 {log.longitude.toFixed(5)}
+                                                <span className="block text-muted-foreground">
+                                                    {formatUtm(
+                                                        log.latitude,
+                                                        log.longitude,
+                                                    )}
+                                                </span>
                                             </td>
                                             <td
                                                 className={cn(

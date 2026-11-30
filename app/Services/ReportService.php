@@ -64,7 +64,7 @@ class ReportService
     {
         $query = Alert::with('device')
             ->where('alert_type', 'overspeed')
-            ->whereBetween('triggered_at', [$from, $to->copy()->endOfDay()])
+            ->whereBetween('triggered_at', [$from->copy()->utc(), $to->copy()->endOfDay()->utc()])
             ->orderBy('triggered_at', 'desc');
 
         if ($devEuiFilter) {
@@ -109,7 +109,7 @@ class ReportService
     {
         $query = Alert::with('device')
             ->where('alert_type', 'geofence')
-            ->whereBetween('triggered_at', [$from, $to->copy()->endOfDay()])
+            ->whereBetween('triggered_at', [$from->copy()->utc(), $to->copy()->endOfDay()->utc()])
             ->orderBy('triggered_at', 'desc');
 
         if ($devEuiFilter) {
@@ -158,7 +158,7 @@ class ReportService
             // Build zone timeline by streaming rows one at a time.
             $timeline = [];
             GpsLog::where('dev_eui', $devEui)
-                ->whereBetween('recorded_at', [$from, $to->copy()->endOfDay()])
+                ->whereBetween('recorded_at', [$from->copy()->utc(), $to->copy()->endOfDay()->utc()])
                 ->orderBy('recorded_at')
                 ->select(['dev_eui', 'latitude', 'longitude', 'speed_kmh', 'recorded_at'])
                 ->lazy()
@@ -340,15 +340,15 @@ class ReportService
                     }
                 }
 
-                if ($zone === 'parking') {
-                    return;
-                }
-
                 $stops[] = [
                     'dev_eui' => $devEui,
                     'device_name' => $device?->device_name ?? $devEui,
                     'unit_type' => $device?->unit_type ?? 'other',
-                    'type' => $zone === null ? 'delay' : 'waiting',
+                    'type' => match ($zone) {
+                        null => 'delay',
+                        'parking' => 'parking',
+                        default => 'waiting',
+                    },
                     'zone' => $zone ?? 'on_route',
                     'latitude' => (float) $stopPoint->latitude,
                     'longitude' => (float) $stopPoint->longitude,
@@ -359,7 +359,7 @@ class ReportService
             };
 
             GpsLog::where('dev_eui', $devEui)
-                ->whereBetween('recorded_at', [$from, $to->copy()->endOfDay()])
+                ->whereBetween('recorded_at', [$from->copy()->utc(), $to->copy()->endOfDay()->utc()])
                 ->orderBy('recorded_at')
                 ->select(['dev_eui', 'latitude', 'longitude', 'speed_kmh', 'recorded_at'])
                 ->lazy()
@@ -402,21 +402,20 @@ class ReportService
                     'waiting_min' => 0.0,
                     'delay_count' => 0,
                     'delay_min' => 0.0,
+                    'parking_count' => 0,
+                    'parking_min' => 0.0,
                 ];
             }
 
-            if ($stop['type'] === 'waiting') {
-                $summaryMap[$key]['waiting_count']++;
-                $summaryMap[$key]['waiting_min'] += $stop['duration_min'];
-            } else {
-                $summaryMap[$key]['delay_count']++;
-                $summaryMap[$key]['delay_min'] += $stop['duration_min'];
-            }
+            $summaryMap[$key][$stop['type'].'_count']++;
+            $summaryMap[$key][$stop['type'].'_min'] += $stop['duration_min'];
         }
 
         $summary = array_values(array_map(function ($s) {
             $s['waiting_min'] = round($s['waiting_min'], 1);
             $s['delay_min'] = round($s['delay_min'], 1);
+            $s['parking_min'] = round($s['parking_min'], 1);
+            $s['idle_min'] = round($s['waiting_min'] + $s['delay_min'], 1);
 
             return $s;
         }, $summaryMap));
@@ -427,6 +426,227 @@ class ReportService
     }
 
     /**
+     * Every entry into and exit from any active geofence, replayed from GPS fixes.
+     *
+     * A visit starts at the first fix inside and ends at the first fix outside. When the
+     * unit goes silent for longer than the gap limit, the visit is closed at its last fix
+     * inside; a visit still open at the end of the range has no exit time.
+     *
+     * @return array{visits: array<int, array<string, mixed>>, warning: ?string}
+     */
+    public function geofenceVisitsData(CarbonInterface $from, CarbonInterface $to, ?string $devEuiFilter): array
+    {
+        $maxGapSeconds = 1800;
+
+        $geofences = Geofence::where('is_active', true)->get(['id', 'name', 'zone_type', 'polygon']);
+
+        if ($geofences->isEmpty()) {
+            return ['visits' => [], 'warning' => 'No active geofences configured.'];
+        }
+
+        $devices = Device::active()
+            ->when($devEuiFilter, fn ($q) => $q->where('dev_eui', $devEuiFilter))
+            ->orderBy('device_name')
+            ->get(['dev_eui', 'device_name', 'unit_type']);
+
+        $visits = [];
+
+        foreach ($devices as $device) {
+            /** @var array<int, array{entered_at: CarbonInterface, last_inside: CarbonInterface}> $open */
+            $open = [];
+            $prevAt = null;
+
+            $close = function (int $geofenceId, ?CarbonInterface $exitedAt) use (&$open, &$visits, $geofences, $device): void {
+                $visit = $open[$geofenceId];
+                $geofence = $geofences->firstWhere('id', $geofenceId);
+                $end = $exitedAt ?? $visit['last_inside'];
+
+                $visits[] = [
+                    'dev_eui' => $device->dev_eui,
+                    'device_name' => $device->device_name ?? $device->dev_eui,
+                    'unit_type' => $device->unit_type ?? 'other',
+                    'geofence_name' => $geofence->name,
+                    'zone_type' => $geofence->zone_type,
+                    'entered_at' => $visit['entered_at']->toIso8601String(),
+                    'exited_at' => $exitedAt?->toIso8601String(),
+                    'duration_min' => round(abs($end->diffInSeconds($visit['entered_at'])) / 60, 1),
+                ];
+
+                unset($open[$geofenceId]);
+            };
+
+            GpsLog::where('dev_eui', $device->dev_eui)
+                ->whereBetween('recorded_at', [$from->copy()->utc(), $to->copy()->endOfDay()->utc()])
+                ->orderBy('recorded_at')
+                ->select(['dev_eui', 'latitude', 'longitude', 'recorded_at'])
+                ->lazy()
+                ->each(function ($log) use (&$open, &$prevAt, $geofences, $close, $maxGapSeconds) {
+                    if ($prevAt !== null && abs($log->recorded_at->diffInSeconds($prevAt)) > $maxGapSeconds) {
+                        foreach (array_keys($open) as $geofenceId) {
+                            $close($geofenceId, $open[$geofenceId]['last_inside']);
+                        }
+                    }
+
+                    foreach ($geofences as $geofence) {
+                        $inside = GeoHelper::pointInPolygon((float) $log->latitude, (float) $log->longitude, $geofence->polygon);
+
+                        if ($inside) {
+                            $open[$geofence->id] ??= ['entered_at' => $log->recorded_at, 'last_inside' => $log->recorded_at];
+                            $open[$geofence->id]['last_inside'] = $log->recorded_at;
+                        } elseif (isset($open[$geofence->id])) {
+                            $close($geofence->id, $log->recorded_at);
+                        }
+                    }
+
+                    $prevAt = $log->recorded_at;
+                });
+
+            foreach (array_keys($open) as $geofenceId) {
+                $close($geofenceId, null);
+            }
+        }
+
+        usort($visits, fn ($a, $b) => strcmp($b['entered_at'], $a['entered_at']));
+
+        return ['visits' => $visits, 'warning' => null];
+    }
+
+    /** Speed bands (km/h, lower bound inclusive) for the speed distribution. */
+    public const SPEED_BANDS = [
+        ['label' => '0–2 (stopped)', 'min' => 0, 'max' => 2],
+        ['label' => '2–10', 'min' => 2, 'max' => 10],
+        ['label' => '10–20', 'min' => 10, 'max' => 20],
+        ['label' => '20–30', 'min' => 20, 'max' => 30],
+        ['label' => '30–40', 'min' => 30, 'max' => 40],
+        ['label' => '40–50', 'min' => 40, 'max' => 50],
+        ['label' => '50+', 'min' => 50, 'max' => null],
+    ];
+
+    /**
+     * Speed statistics per unit per day plus a time-weighted speed distribution.
+     *
+     * Each fix's speed holds until the next fix; gaps longer than the gap limit are not counted.
+     * Average speed only covers moving time (≥ 2 km/h) so parked hours do not drag it down.
+     *
+     * @return array{daily: array<int, array<string, mixed>>, distribution: array<int, array<string, mixed>>, units: array<int, array<string, mixed>>}
+     */
+    public function speedProfileData(CarbonInterface $from, CarbonInterface $to, ?string $devEuiFilter): array
+    {
+        $movingThresholdKmh = 2.0;
+        $maxGapSeconds = 300;
+        $bandCount = count(self::SPEED_BANDS);
+
+        $devices = Device::active()
+            ->when($devEuiFilter, fn ($q) => $q->where('dev_eui', $devEuiFilter))
+            ->orderBy('device_name')
+            ->get(['dev_eui', 'device_name', 'unit_type']);
+
+        $daily = [];
+        $units = [];
+        $fleetBandSeconds = array_fill(0, $bandCount, 0);
+
+        $bandIndex = function (float $speed): int {
+            foreach (self::SPEED_BANDS as $i => $band) {
+                if ($band['max'] === null || $speed < $band['max']) {
+                    return $i;
+                }
+            }
+
+            return count(self::SPEED_BANDS) - 1;
+        };
+
+        foreach ($devices as $device) {
+            /** @var array<string, array{moving_seconds: int, speed_seconds: float, max: float, points: int}> $days */
+            $days = [];
+            $unitBandSeconds = array_fill(0, $bandCount, 0);
+            $prev = null;
+
+            GpsLog::where('dev_eui', $device->dev_eui)
+                ->whereBetween('recorded_at', [$from->copy()->utc(), $to->copy()->endOfDay()->utc()])
+                ->orderBy('recorded_at')
+                ->select(['dev_eui', 'speed_kmh', 'recorded_at'])
+                ->lazy()
+                ->each(function ($curr) use (&$prev, &$days, &$unitBandSeconds, $bandIndex, $movingThresholdKmh, $maxGapSeconds) {
+                    $speed = (float) $curr->speed_kmh;
+                    $day = $curr->recorded_at->copy()->setTimezone(DashboardService::TIMEZONE)->toDateString();
+                    $days[$day] ??= ['moving_seconds' => 0, 'speed_seconds' => 0.0, 'max' => 0.0, 'points' => 0];
+                    $days[$day]['points']++;
+                    $days[$day]['max'] = max($days[$day]['max'], $speed);
+
+                    if ($prev !== null) {
+                        $gap = abs($curr->recorded_at->diffInSeconds($prev->recorded_at));
+                        $prevSpeed = (float) $prev->speed_kmh;
+                        $prevDay = $prev->recorded_at->copy()->setTimezone(DashboardService::TIMEZONE)->toDateString();
+
+                        if ($gap > 0 && $gap <= $maxGapSeconds) {
+                            $unitBandSeconds[$bandIndex($prevSpeed)] += $gap;
+
+                            if ($prevSpeed >= $movingThresholdKmh) {
+                                $days[$prevDay]['moving_seconds'] += $gap;
+                                $days[$prevDay]['speed_seconds'] += $prevSpeed * $gap;
+                            }
+                        }
+                    }
+
+                    $prev = $curr;
+                });
+
+            if ($days === []) {
+                continue;
+            }
+
+            $unitMoving = 0;
+            $unitSpeedSeconds = 0.0;
+            $unitMax = 0.0;
+
+            foreach ($days as $date => $d) {
+                $daily[] = [
+                    'dev_eui' => $device->dev_eui,
+                    'device_name' => $device->device_name ?? $device->dev_eui,
+                    'unit_type' => $device->unit_type ?? 'other',
+                    'date' => $date,
+                    'avg_speed_kmh' => $d['moving_seconds'] > 0 ? round($d['speed_seconds'] / $d['moving_seconds'], 1) : null,
+                    'max_speed_kmh' => round($d['max'], 1),
+                    'moving_hours' => round($d['moving_seconds'] / 3600, 2),
+                    'point_count' => $d['points'],
+                ];
+
+                $unitMoving += $d['moving_seconds'];
+                $unitSpeedSeconds += $d['speed_seconds'];
+                $unitMax = max($unitMax, $d['max']);
+            }
+
+            $unitTotal = array_sum($unitBandSeconds);
+            $units[] = [
+                'dev_eui' => $device->dev_eui,
+                'device_name' => $device->device_name ?? $device->dev_eui,
+                'unit_type' => $device->unit_type ?? 'other',
+                'avg_speed_kmh' => $unitMoving > 0 ? round($unitSpeedSeconds / $unitMoving, 1) : null,
+                'max_speed_kmh' => round($unitMax, 1),
+                'moving_hours' => round($unitMoving / 3600, 2),
+                'bands_pct' => array_map(fn (int $s) => $unitTotal > 0 ? round($s / $unitTotal * 100, 1) : 0.0, $unitBandSeconds),
+            ];
+
+            foreach ($unitBandSeconds as $i => $seconds) {
+                $fleetBandSeconds[$i] += $seconds;
+            }
+        }
+
+        $fleetTotal = array_sum($fleetBandSeconds);
+        $distribution = array_map(fn (array $band, int $seconds) => [
+            'label' => $band['label'],
+            'min_kmh' => $band['min'],
+            'max_kmh' => $band['max'],
+            'hours' => round($seconds / 3600, 2),
+            'pct' => $fleetTotal > 0 ? round($seconds / $fleetTotal * 100, 1) : 0.0,
+        ], self::SPEED_BANDS, $fleetBandSeconds);
+
+        usort($daily, fn ($a, $b) => [$b['date'], $a['device_name']] <=> [$a['date'], $b['device_name']]);
+
+        return ['daily' => $daily, 'distribution' => $distribution, 'units' => $units];
+    }
+
+    /**
      * @return array<int, array<string, mixed>>
      */
     public function gatewayReliabilityRows(CarbonInterface $from, CarbonInterface $to): array
@@ -434,7 +654,7 @@ class ReportService
         return GpsLog::query()
             ->selectRaw('gateway_id, COUNT(*) as uplink_count, COUNT(DISTINCT dev_eui) as device_count, AVG(rssi) as avg_rssi, MIN(rssi) as min_rssi, MAX(rssi) as max_rssi, AVG(snr) as avg_snr, MIN(recorded_at) as first_seen, MAX(recorded_at) as last_seen')
             ->whereNotNull('gateway_id')
-            ->whereBetween('recorded_at', [$from, $to->copy()->endOfDay()])
+            ->whereBetween('recorded_at', [$from->copy()->utc(), $to->copy()->endOfDay()->utc()])
             ->groupBy('gateway_id')
             ->orderByDesc('uplink_count')
             ->get()
